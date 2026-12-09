@@ -20,12 +20,7 @@ cargo fmt --check
 
 ## Component notes
 
-- pkg-config-compatible `.pc` parser/resolver: `Name:`/`Version:` fields,
-  `key=value` variables, `${var}`/`${pcfiledir}` expansion, `Requires` /
-  `Requires.private` recursion (comma and whitespace separated, version
-  constraints `= != < <= > >=`), `--cflags/--libs/--static/--modversion/
-  --exists/--variable/--atleast-version/--exact-version/--print-requires`.
-- Search path: `PKG_CONFIG_PATH`, `PKG_CONFIG_LIBDIR`, then compiled-in
-  defaults; `*`/`?` glob expansion in path components.
-- System default dirs (`/usr/include`, `/usr/lib`, ...) filtered from
-  output like upstream pkg-config.
+- unzip(1)-compatible ZIP reader/extractor: parses the End Of Central
+  Directory record, central directory, and local file headers;
+  extracts stored (method 0) and deflated (method 8) entries.
+- `-l` listing, `-t` test, `-o` overwrite, `-d dir`, member selection.
