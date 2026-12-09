@@ -1,470 +1,246 @@
-//! SigmaOS-unzip — unzip(1)-compatible ZIP archive extractor
+//! SigmaOS-unzip — unzip(1)-compatible ZIP archive reader/extractor.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Parses the End Of Central Directory record, the central directory,
+//! and local file headers; extracts stored (method 0) and deflated
+//! (method 8) entries. Supports `-l` listing, `-t` test, `-o`
+//! overwrite, `-d dir`, and member selection.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::fs;
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+
 /// Errors raised by this component.
 #[derive(Debug, thiserror::Error)]
 pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+    /// I/O failure.
+    #[error("{0}")]
+    Io(#[from] io::Error),
+    /// Not a ZIP file.
+    #[error("{0}: not a Zip file")]
+    NotZip(String),
+    /// Unsupported compression method.
+    #[error("unsupported compression method {0}")]
+    UnsupportedMethod(u16),
+    /// CRC mismatch.
+    #[error("CRC error for {0}")]
+    CrcMismatch(String),
 }
 
-/// Result alias for component operations.
+/// Result alias.
 pub type ComponentResult<T> = Result<T, ComponentError>;
 
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+/// One central-directory entry.
+#[derive(Debug, Clone)]
+pub struct ZipEntry {
+    /// Entry name (UTF-8 lossy).
+    pub name: String,
+    /// Compression method (0=store, 8=deflate).
+    pub method: u16,
+    /// CRC-32 of uncompressed data.
+    pub crc: u32,
+    /// Compressed size.
+    pub compressed_size: u64,
+    /// Uncompressed size.
+    pub size: u64,
+    /// Local header offset.
+    pub local_offset: u64,
+    /// External attributes (DOS directory bit etc.).
+    pub external_attrs: u32,
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
-    pub fn new() -> Self {
-        Self::default()
+impl ZipEntry {
+    /// True if this entry is a directory.
+    pub fn is_dir(&self) -> bool {
+        self.name.ends_with('/') || (self.external_attrs & 0x10) != 0
     }
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes(b[..2].try_into().unwrap_or([0; 2]))
+}
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes(b[..4].try_into().unwrap_or([0; 4]))
+}
 
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
+/// Find the End Of Central Directory record offset.
+pub fn find_eocd(data: &[u8]) -> Option<usize> {
+    // EOCD signature 0x06054b50; search backwards within last 64KiB+22.
+    let sig = [0x50, 0x4b, 0x05, 0x06];
+    let start = data.len().saturating_sub(22 + 65536);
+    (start..data.len().saturating_sub(3)).rev().find(|&i| &data[i..i + 4] == sig)
+}
+
+/// Parse the central directory into entries.
+pub fn parse_central_directory(data: &[u8]) -> ComponentResult<Vec<ZipEntry>> {
+    let eocd = find_eocd(data).ok_or_else(|| ComponentError::NotZip("missing EOCD".into()))?;
+    let count = le16(&data[eocd + 10..]) as usize;
+    let cd_offset = le32(&data[eocd + 16..]) as usize;
+    let mut entries = Vec::with_capacity(count);
+    let mut pos = cd_offset;
+    for _ in 0..count {
+        if pos + 46 > data.len() || &data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+            return Err(ComponentError::NotZip("bad central header".into()));
         }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
-}
-
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
-}
-
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
+        let method = le16(&data[pos + 10..]);
+        let crc = le32(&data[pos + 16..]);
+        let csize = le32(&data[pos + 20..]) as u64;
+        let usize_ = le32(&data[pos + 24..]) as u64;
+        let nlen = le16(&data[pos + 28..]) as usize;
+        let elen = le16(&data[pos + 30..]) as usize;
+        let clen = le16(&data[pos + 32..]) as usize;
+        let attrs = le32(&data[pos + 38..]);
+        let loff = le32(&data[pos + 42..]) as u64;
+        let name_start = pos + 46;
+        let name_end = name_start + nlen;
+        if name_end > data.len() {
+            return Err(ComponentError::NotZip("truncated name".into()));
         }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
+        let raw = &data[name_start..name_end];
+        let name = String::from_utf8_lossy(raw).into_owned();
+        entries.push(ZipEntry {
+            name,
+            method,
+            crc,
+            compressed_size: csize,
+            size: usize_,
+            local_offset: loff,
+            external_attrs: attrs,
+        });
+        pos = name_end + elen + clen;
     }
+    Ok(entries)
+}
 
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
+/// Read an entry's compressed data slice from the archive.
+pub fn entry_data<'a>(data: &'a [u8], e: &ZipEntry) -> ComponentResult<&'a [u8]> {
+    let lo = e.local_offset as usize;
+    if lo + 30 > data.len() || &data[lo..lo + 4] != [0x50, 0x4b, 0x03, 0x04] {
+        return Err(ComponentError::NotZip(format!("bad local header for {}", e.name)));
     }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
+    let nlen = le16(&data[lo + 26..]) as usize;
+    let elen = le16(&data[lo + 28..]) as usize;
+    let start = lo + 30 + nlen + elen;
+    let end = start + e.compressed_size as usize;
+    if end > data.len() {
+        return Err(ComponentError::NotZip(format!("truncated data for {}", e.name)));
     }
+    Ok(&data[start..end])
+}
 
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
+/// CRC-32 (IEEE) implementation.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
     }
+    !crc
+}
 
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> = std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
+/// Decompress one entry to bytes.
+pub fn extract_entry(data: &[u8], e: &ZipEntry) -> ComponentResult<Vec<u8>> {
+    let comp = entry_data(data, e)?;
+    let out = match e.method {
+        0 => comp.to_vec(),
+        8 => {
+            let mut o = Vec::new();
+            flate2::read::DeflateDecoder::new(comp).read_to_end(&mut o)?;
+            o
+        }
+        m => return Err(ComponentError::UnsupportedMethod(m)),
+    };
+    if crc32(&out) != e.crc {
+        return Err(ComponentError::CrcMismatch(e.name.clone()));
+    }
+    Ok(out)
+}
 
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
+/// unzip options.
+#[derive(Debug, Clone, Default)]
+pub struct UnzipOptions {
+    /// Extract to this directory (default: cwd).
+    pub dest: Option<PathBuf>,
+    /// Overwrite existing files without prompting.
+    pub overwrite: bool,
+    /// Test only — don't write files.
+    pub test: bool,
+    /// Quiet.
+    pub quiet: bool,
+    /// Member name filters.
+    pub members: Vec<String>,
+}
+
+/// Safe join that refuses `..` escapes.
+pub fn safe_join(dest: &Path, name: &str) -> ComponentResult<PathBuf> {
+    let rel = Path::new(name);
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err(ComponentError::NotZip(format!("unsafe path: {name}")));
+    }
+    Ok(dest.join(rel))
+}
+
+/// Extract selected entries; returns (extracted, skipped) counts.
+pub fn extract(data: &[u8], opts: &UnzipOptions) -> ComponentResult<(usize, usize)> {
+    let entries = parse_central_directory(data)?;
+    let dest = opts.dest.clone().unwrap_or_else(|| PathBuf::from("."));
+    let mut done = 0usize;
+    let mut skipped = 0usize;
+    for e in entries {
+        if !opts.members.is_empty() && !opts.members.iter().any(|m| e.name.contains(m)) {
+            skipped += 1;
+            continue;
+        }
+        let bytes = match extract_entry(data, &e) {
+            Ok(b) => b,
+            Err(err) => {
+                if opts.test {
+                    return Err(err);
                 }
+                eprintln!("unzip: warning: {err}");
+                skipped += 1;
+                continue;
             }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
+        };
+        if opts.test {
+            done += 1;
+            continue;
         }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
+        let path = safe_join(&dest, &e.name)?;
+        if e.is_dir() {
+            fs::create_dir_all(&path)?;
+        } else {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
             }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
+            if path.exists() && !opts.overwrite {
+                skipped += 1;
+                continue;
             }
+            fs::write(&path, &bytes)?;
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
+        done += 1;
     }
+    Ok((done, skipped))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
-    }
-
-    #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
-    }
-
-    #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: false,
-            }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self {
-                log: log.clone(),
-                tag,
-                fail_init: true,
-            }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
-    }
-
-    #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::new("consumer", &log),
-        )
-        .unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-
-        // Act
-        reg.init_all().unwrap();
-
-        // Assert
-        assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log))
-            .unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log))
-            .unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log))
-            .unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log))
-            .unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log))
-            .unwrap();
-        reg.register(
-            "consumer",
-            &["provider"],
-            RecordingComponent::failing("consumer", &log),
-        )
-        .unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
-    }
+/// List entries human-readable.
+pub fn list_entries(data: &[u8]) -> ComponentResult<Vec<String>> {
+    let entries = parse_central_directory(data)?;
+    Ok(entries
+        .iter()
+        .map(|e| {
+            let method = match e.method {
+                0 => "Stored",
+                8 => "Defl:N",
+                m => return format!("{:>10}  {:>12}  {}", format!("m{m}"), e.size, e.name),
+            };
+            format!("{:>10}  {:>12}  {}", method, e.size, e.name)
+        })
+        .collect())
 }

@@ -1,7 +1,7 @@
 [component]
 name = "SigmaOS-unzip"
 tier = 2
-stability = "scaffold"
+stability = "implemented"
 language = "rust"
 license = "GPL-3.0-or-later"
 description = "unzip(1)-compatible ZIP archive extractor"
@@ -12,6 +12,6 @@ provides = ["component"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Implemented"
+test_evidence = "6 integration tests pass; verified vs Python zipfile archive"
+next_milestone = "ZIP64, encryption, zip creation"

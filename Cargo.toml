@@ -1,10 +1,10 @@
 [package]
-name = "sigmaos_unzip"
+name = "sigmaos-unzip"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.75"
 authors = ["SigmaOS Contributors"]
-description = "SigmaOS component: SigmaOS-unzip"
+description = "unzip(1)-compatible ZIP archive extractor"
 repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-unzip"
 license = "GPL-3.0-or-later"
 keywords = ["sigmaos", "os", "systems"]
@@ -12,12 +12,17 @@ categories = ["os"]
 publish = false
 
 [lib]
-name = "sigmaos_unzip_lib"
+name = "sigmaos_unzip"
 path = "src/lib.rs"
 crate-type = ["rlib"]
 
+[[bin]]
+name = "unzip"
+path = "src/main.rs"
+
 [dependencies]
 thiserror = "1.0"
+flate2 = "1"
 log = "0.4"
 
 [dev-dependencies]
