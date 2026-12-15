@@ -19,7 +19,11 @@ fn build_zip() -> Vec<u8> {
         .map(|(n, d, m)| (n.to_string(), d.to_vec(), m))
         .chain(std::iter::once(("data.bin".to_string(), deflated, 8u16)))
         .collect();
-    let raw_map: Vec<Vec<u8>> = vec![b"hello world".to_vec(), Vec::new(), b"deflated content here".to_vec()];
+    let raw_map: Vec<Vec<u8>> = vec![
+        b"hello world".to_vec(),
+        Vec::new(),
+        b"deflated content here".to_vec(),
+    ];
 
     for (i, (name, comp, method)) in all.iter().enumerate() {
         let offset = out.len() as u32;
@@ -88,7 +92,10 @@ fn extracts_store_and_deflate() {
     let zip = build_zip();
     let entries = parse_central_directory(&zip).unwrap();
     assert_eq!(extract_entry(&zip, &entries[0]).unwrap(), b"hello world");
-    assert_eq!(extract_entry(&zip, &entries[2]).unwrap(), b"deflated content here");
+    assert_eq!(
+        extract_entry(&zip, &entries[2]).unwrap(),
+        b"deflated content here"
+    );
 }
 
 #[test]
@@ -123,7 +130,13 @@ fn extract_to_dir() {
     };
     let (done, _) = extract(&zip, &opts).unwrap();
     assert_eq!(done, 3);
-    assert_eq!(std::fs::read(dir.join("hello.txt")).unwrap(), b"hello world");
-    assert_eq!(std::fs::read(dir.join("data.bin")).unwrap(), b"deflated content here");
+    assert_eq!(
+        std::fs::read(dir.join("hello.txt")).unwrap(),
+        b"hello world"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("data.bin")).unwrap(),
+        b"deflated content here"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

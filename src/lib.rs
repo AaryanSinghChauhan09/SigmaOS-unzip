@@ -70,7 +70,9 @@ pub fn find_eocd(data: &[u8]) -> Option<usize> {
     // EOCD signature 0x06054b50; search backwards within last 64KiB+22.
     let sig = [0x50, 0x4b, 0x05, 0x06];
     let start = data.len().saturating_sub(22 + 65536);
-    (start..data.len().saturating_sub(3)).rev().find(|&i| &data[i..i + 4] == sig)
+    (start..data.len().saturating_sub(3))
+        .rev()
+        .find(|&i| &data[i..i + 4] == sig)
 }
 
 /// Parse the central directory into entries.
@@ -118,14 +120,20 @@ pub fn parse_central_directory(data: &[u8]) -> ComponentResult<Vec<ZipEntry>> {
 pub fn entry_data<'a>(data: &'a [u8], e: &ZipEntry) -> ComponentResult<&'a [u8]> {
     let lo = e.local_offset as usize;
     if lo + 30 > data.len() || &data[lo..lo + 4] != [0x50, 0x4b, 0x03, 0x04] {
-        return Err(ComponentError::NotZip(format!("bad local header for {}", e.name)));
+        return Err(ComponentError::NotZip(format!(
+            "bad local header for {}",
+            e.name
+        )));
     }
     let nlen = le16(&data[lo + 26..]) as usize;
     let elen = le16(&data[lo + 28..]) as usize;
     let start = lo + 30 + nlen + elen;
     let end = start + e.compressed_size as usize;
     if end > data.len() {
-        return Err(ComponentError::NotZip(format!("truncated data for {}", e.name)));
+        return Err(ComponentError::NotZip(format!(
+            "truncated data for {}",
+            e.name
+        )));
     }
     Ok(&data[start..end])
 }
@@ -179,7 +187,11 @@ pub struct UnzipOptions {
 /// Safe join that refuses `..` escapes.
 pub fn safe_join(dest: &Path, name: &str) -> ComponentResult<PathBuf> {
     let rel = Path::new(name);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
         return Err(ComponentError::NotZip(format!("unsafe path: {name}")));
     }
     Ok(dest.join(rel))
