@@ -72,7 +72,7 @@ pub fn find_eocd(data: &[u8]) -> Option<usize> {
     let start = data.len().saturating_sub(22 + 65536);
     (start..data.len().saturating_sub(3))
         .rev()
-        .find(|&i| &data[i..i + 4] == sig)
+        .find(|&i| data[i..i + 4] == sig)
 }
 
 /// Parse the central directory into entries.
@@ -83,7 +83,7 @@ pub fn parse_central_directory(data: &[u8]) -> ComponentResult<Vec<ZipEntry>> {
     let mut entries = Vec::with_capacity(count);
     let mut pos = cd_offset;
     for _ in 0..count {
-        if pos + 46 > data.len() || &data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
+        if pos + 46 > data.len() || data[pos..pos + 4] != [0x50, 0x4b, 0x01, 0x02] {
             return Err(ComponentError::NotZip("bad central header".into()));
         }
         let method = le16(&data[pos + 10..]);
@@ -119,7 +119,7 @@ pub fn parse_central_directory(data: &[u8]) -> ComponentResult<Vec<ZipEntry>> {
 /// Read an entry's compressed data slice from the archive.
 pub fn entry_data<'a>(data: &'a [u8], e: &ZipEntry) -> ComponentResult<&'a [u8]> {
     let lo = e.local_offset as usize;
-    if lo + 30 > data.len() || &data[lo..lo + 4] != [0x50, 0x4b, 0x03, 0x04] {
+    if lo + 30 > data.len() || data[lo..lo + 4] != [0x50, 0x4b, 0x03, 0x04] {
         return Err(ComponentError::NotZip(format!(
             "bad local header for {}",
             e.name
