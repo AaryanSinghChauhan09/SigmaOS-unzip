@@ -24,3 +24,7 @@ cargo fmt --check
   Directory record, central directory, and local file headers;
   extracts stored (method 0) and deflated (method 8) entries.
 - `-l` listing, `-t` test, `-o` overwrite, `-d dir`, member selection.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-unzip-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
