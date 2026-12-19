@@ -1,6 +1,6 @@
 ---
 name: sigmaos-unzip-maintenance
-description: Maintain SigmaOS-unzip (system): unzip(1)-compatible ZIP archive extractor
+description: "Maintain SigmaOS-unzip (system): unzip(1)-compatible ZIP archive extractor"
 ---
 
 # SigmaOS-unzip Maintenance & Parity Skill
