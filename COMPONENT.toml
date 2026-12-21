@@ -8,7 +8,7 @@ description = "unzip(1)-compatible ZIP archive extractor"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["unzip", "sigmaos-unzip"]
 depends_on = []
 
 [maturity]
