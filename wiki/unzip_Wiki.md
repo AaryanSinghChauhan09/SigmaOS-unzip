@@ -6,7 +6,7 @@ unzip(1)-compatible ZIP archive extractor
 
 SigmaOS-unzip is a SigmaOS component. **Language:** rust · **Tier:** 2 · **Stability:** implemented
 
-**Provides:** `component`
+**Provides:** `unzip`, `sigmaos-unzip`
 
 **Depends on:** (none)
 
