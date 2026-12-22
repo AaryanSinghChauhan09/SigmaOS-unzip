@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  component
+- Provides:  `unzip`, `sigmaos-unzip`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 
