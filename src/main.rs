@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-unzip — unzip(1)-compatible CLI.
 
 use sigmaos_unzip::{extract, list_entries, ComponentError, UnzipOptions};
