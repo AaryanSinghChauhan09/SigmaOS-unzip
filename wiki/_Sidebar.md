@@ -1,6 +1,7 @@
 ## SigmaOS-unzip
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-unzip — Development Plan
 - [unzip_Wiki](unzip_Wiki.md) — SigmaOS-unzip Component Wiki
 
 ## Fleet
